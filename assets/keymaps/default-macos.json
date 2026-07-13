@@ -1587,6 +1587,18 @@
     },
   },
   {
+    "context": "MermaidDiagramViewer",
+    "use_key_equivalents": true,
+    "bindings": {
+      "escape": "diagram_viewer::Close",
+      "cmd-=": "diagram_viewer::ZoomIn",
+      "cmd-+": "diagram_viewer::ZoomIn",
+      "cmd--": "diagram_viewer::ZoomOut",
+      "cmd-0": "diagram_viewer::ResetZoom",
+      "cmd-shift-0": "diagram_viewer::FitToView",
+    },
+  },
+  {
     "context": "RunModal",
     "bindings": {
       "cmd-1": "new_process_modal::ActivateTaskTab",

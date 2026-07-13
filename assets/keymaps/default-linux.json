@@ -1533,6 +1533,17 @@
     },
   },
   {
+    "context": "MermaidDiagramViewer",
+    "bindings": {
+      "escape": "diagram_viewer::Close",
+      "ctrl-=": "diagram_viewer::ZoomIn",
+      "ctrl-+": "diagram_viewer::ZoomIn",
+      "ctrl--": "diagram_viewer::ZoomOut",
+      "ctrl-0": "diagram_viewer::ResetZoom",
+      "ctrl-shift-0": "diagram_viewer::FitToView",
+    },
+  },
+  {
     "context": "RunModal",
     "bindings": {
       "alt-1": "new_process_modal::ActivateTaskTab",

@@ -8,15 +8,27 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use ui::{CopyButton, TintColor, prelude::*};
+use ui::{CopyButton, TintColor, Tooltip, prelude::*};
 
 use crate::parser::{CodeBlockKind, MarkdownEvent, MarkdownTag};
 use settings::Settings as _;
 use theme_settings::ThemeSettings;
 
-use super::{CopyButtonVisibility, Markdown, MarkdownStyle, ParsedMarkdown};
+use super::{CopyButtonVisibility, Markdown, MarkdownStyle, MermaidExpandCallback, ParsedMarkdown};
 
 type MermaidDiagramCache = HashMap<ParsedMarkdownMermaidDiagramContents, Arc<CachedMermaidDiagram>>;
+
+/// A successfully rendered mermaid diagram, along with the SVG it was
+/// rasterized from so consumers can re-rasterize it at other scales.
+#[derive(Clone)]
+pub struct MermaidDiagramImage {
+    /// The diagram rasterized at `scale`.
+    pub image: Arc<RenderImage>,
+    /// The themed SVG source of the diagram.
+    pub svg: Arc<str>,
+    /// The scale multiplier the diagram was rasterized at (1.0 = 100%).
+    pub scale: f32,
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedMarkdownMermaidDiagram {
@@ -37,7 +49,7 @@ pub(crate) struct MermaidState {
 }
 
 struct CachedMermaidDiagram {
-    render_image: Arc<OnceLock<anyhow::Result<Arc<RenderImage>>>>,
+    rendered: Arc<OnceLock<anyhow::Result<MermaidDiagramImage>>>,
     fallback_image: Option<Arc<RenderImage>>,
     _task: Task<()>,
 }
@@ -61,9 +73,9 @@ impl MermaidState {
         old_order.get(idx).and_then(|old_content| {
             cache.get(old_content).and_then(|old_cached| {
                 old_cached
-                    .render_image
+                    .rendered
                     .get()
-                    .and_then(|result| result.as_ref().ok().cloned())
+                    .and_then(|result| result.as_ref().ok().map(|rendered| rendered.image.clone()))
                     .or_else(|| old_cached.fallback_image.clone())
             })
         })
@@ -99,8 +111,8 @@ impl CachedMermaidDiagram {
         fallback_image: Option<Arc<RenderImage>>,
         cx: &mut Context<Markdown>,
     ) -> Self {
-        let render_image = Arc::new(OnceLock::<anyhow::Result<Arc<RenderImage>>>::new());
-        let render_image_clone = render_image.clone();
+        let rendered = Arc::new(OnceLock::<anyhow::Result<MermaidDiagramImage>>::new());
+        let rendered_clone = rendered.clone();
         let svg_renderer = cx.svg_renderer();
         let mermaid_theme = build_mermaid_theme(cx);
 
@@ -110,12 +122,17 @@ impl CachedMermaidDiagram {
                     let svg_string =
                         mermaid_render::render_to_svg(&contents.contents, &mermaid_theme)?;
                     let scale = contents.scale as f32 / 100.0;
-                    svg_renderer
+                    let image = svg_renderer
                         .render_single_frame(svg_string.as_bytes(), scale)
-                        .map_err(|error| anyhow::anyhow!("{error}"))
+                        .map_err(|error| anyhow::anyhow!("{error}"))?;
+                    Ok(MermaidDiagramImage {
+                        image,
+                        svg: svg_string.into(),
+                        scale,
+                    })
                 })
                 .await;
-            let _ = render_image_clone.set(value);
+            let _ = rendered_clone.set(value);
             this.update(cx, |_, cx| {
                 cx.notify();
             })
@@ -123,7 +140,7 @@ impl CachedMermaidDiagram {
         });
 
         Self {
-            render_image,
+            rendered,
             fallback_image,
             _task: task,
         }
@@ -136,10 +153,14 @@ impl CachedMermaidDiagram {
     ) -> Self {
         let result = Arc::new(OnceLock::new());
         if let Some(render_image) = render_image {
-            let _ = result.set(Ok(render_image));
+            let _ = result.set(Ok(MermaidDiagramImage {
+                image: render_image,
+                svg: "".into(),
+                scale: 1.0,
+            }));
         }
         Self {
-            render_image: result,
+            rendered: result,
             fallback_image,
             _task: Task::ready(()),
         }
@@ -318,31 +339,43 @@ pub(crate) fn render_mermaid_diagram(
     source_offset: usize,
     showing_code: bool,
     copy_button_visibility: CopyButtonVisibility,
+    on_expand: Option<MermaidExpandCallback>,
 ) -> AnyElement {
     let cached = mermaid_state.cache.get(&parsed.contents);
-    let render_result = cached.and_then(|cached| cached.render_image.get());
+    let render_result = cached.and_then(|cached| cached.rendered.get());
     let show_interactive = copy_button_visibility != CopyButtonVisibility::Hidden;
 
     let code = parsed.contents.contents.clone();
+    let expand = match render_result {
+        Some(Ok(rendered)) => on_expand
+            .filter(|_| show_interactive && !showing_code)
+            .map(|on_expand| (rendered.clone(), on_expand)),
+        _ => None,
+    };
 
     let mut container = div().group("code_block").relative().w_full().rounded_lg();
     container.style().refine(&style.code_block);
 
-    match render_result {
-        Some(Ok(render_image)) => {
+    let container = match render_result {
+        Some(Ok(rendered)) => {
             let body = if showing_code {
                 render_mermaid_code_view(&parsed.contents.contents)
             } else {
-                div()
-                    .w_full()
-                    .child(
-                        img(ImageSource::Render(render_image.clone()))
-                            .max_w_full()
-                            .with_fallback(|| {
-                                Label::new("Failed to Load Mermaid Diagram").into_any_element()
-                            }),
-                    )
-                    .into_any_element()
+                let image = img(ImageSource::Render(rendered.image.clone()))
+                    .max_w_full()
+                    .with_fallback(|| {
+                        Label::new("Failed to Load Mermaid Diagram").into_any_element()
+                    });
+                match expand.clone() {
+                    Some((rendered, on_expand)) => div()
+                        .id(("mermaid-diagram", source_offset))
+                        .w_full()
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| on_expand(&rendered, window, cx))
+                        .child(image)
+                        .into_any_element(),
+                    None => div().w_full().child(image).into_any_element(),
+                }
             };
 
             container
@@ -354,60 +387,34 @@ pub(crate) fn render_mermaid_diagram(
                     ))
                 })
                 .child(body)
-                .when(show_interactive, |container| {
-                    container.child(render_mermaid_copy_button(
-                        source_offset,
-                        code.to_string(),
-                        markdown,
-                    ))
-                })
-                .into_any_element()
         }
         Some(Err(_)) => {
             // Render failed — show the source code without tabs
-            container
-                .child(render_mermaid_code_view(&parsed.contents.contents))
-                .when(show_interactive, |container| {
-                    container.child(render_mermaid_copy_button(
-                        source_offset,
-                        code.to_string(),
-                        markdown,
-                    ))
-                })
-                .into_any_element()
+            container.child(render_mermaid_code_view(&parsed.contents.contents))
         }
         None => {
             // Still rendering
             if let Some(fallback) = cached.and_then(|cached| cached.fallback_image.as_ref()) {
-                container
-                    .child(
-                        div()
-                            .w_full()
-                            .child(
-                                img(ImageSource::Render(fallback.clone()))
-                                    .max_w_full()
-                                    .with_fallback(|| {
-                                        div()
-                                            .child(Label::new("Failed to load mermaid diagram"))
-                                            .into_any_element()
-                                    }),
-                            )
-                            .with_animation(
-                                "mermaid-fallback-pulse",
-                                Animation::new(Duration::from_secs(2))
-                                    .repeat()
-                                    .with_easing(pulsating_between(0.6, 1.0)),
-                                |element, delta| element.opacity(delta),
-                            ),
-                    )
-                    .when(show_interactive, |container| {
-                        container.child(render_mermaid_copy_button(
-                            source_offset,
-                            code.to_string(),
-                            markdown,
-                        ))
-                    })
-                    .into_any_element()
+                container.child(
+                    div()
+                        .w_full()
+                        .child(
+                            img(ImageSource::Render(fallback.clone()))
+                                .max_w_full()
+                                .with_fallback(|| {
+                                    div()
+                                        .child(Label::new("Failed to load mermaid diagram"))
+                                        .into_any_element()
+                                }),
+                        )
+                        .with_animation(
+                            "mermaid-fallback-pulse",
+                            Animation::new(Duration::from_secs(2))
+                                .repeat()
+                                .with_easing(pulsating_between(0.6, 1.0)),
+                            |element, delta| element.opacity(delta),
+                        ),
+                )
             } else {
                 // No fallback — show the code so the user has something to look at
                 container
@@ -426,17 +433,20 @@ pub(crate) fn render_mermaid_diagram(
                                 ),
                         ),
                     )
-                    .when(show_interactive, |container| {
-                        container.child(render_mermaid_copy_button(
-                            source_offset,
-                            code.to_string(),
-                            markdown,
-                        ))
-                    })
-                    .into_any_element()
             }
         }
-    }
+    };
+
+    container
+        .when(show_interactive, |container| {
+            container.child(render_mermaid_buttons(
+                source_offset,
+                code.to_string(),
+                markdown,
+                expand,
+            ))
+        })
+        .into_any_element()
 }
 
 fn render_mermaid_tab_header(
@@ -491,10 +501,11 @@ fn render_mermaid_tab_header(
         )
 }
 
-fn render_mermaid_copy_button(
+fn render_mermaid_buttons(
     source_offset: usize,
     code: String,
     markdown: Entity<Markdown>,
+    expand: Option<(MermaidDiagramImage, MermaidExpandCallback)>,
 ) -> impl IntoElement {
     let id = ElementId::NamedChild(
         Arc::new(ElementId::from(("copy-mermaid-code", markdown.entity_id()))),
@@ -502,28 +513,48 @@ fn render_mermaid_copy_button(
     );
 
     div().absolute().top_1().right_1().justify_end().child(
-        CopyButton::new(id.clone(), code.clone())
-            .visible_on_hover("code_block")
-            .custom_on_click({
-                move |_window, cx| {
-                    let id = id.clone();
-                    markdown.update(cx, |this, cx| {
-                        this.copied_code_blocks.insert(id.clone());
-                        cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor().timer(Duration::from_secs(2)).await;
-                            cx.update(|cx| {
-                                this.update(cx, |this, cx| {
-                                    this.copied_code_blocks.remove(&id);
-                                    cx.notify();
+        h_flex()
+            .gap_0p5()
+            .when_some(expand, |this, (rendered, on_expand)| {
+                let expand_id = ElementId::NamedChild(
+                    Arc::new(ElementId::from((
+                        "expand-mermaid-diagram",
+                        markdown.entity_id(),
+                    ))),
+                    source_offset.to_string().into(),
+                );
+                this.child(
+                    IconButton::new(expand_id, IconName::Maximize)
+                        .icon_size(IconSize::Small)
+                        .visible_on_hover("code_block")
+                        .tooltip(Tooltip::text("Expand Diagram"))
+                        .on_click(move |_event, window, cx| on_expand(&rendered, window, cx)),
+                )
+            })
+            .child(
+                CopyButton::new(id.clone(), code.clone())
+                    .visible_on_hover("code_block")
+                    .custom_on_click({
+                        move |_window, cx| {
+                            let id = id.clone();
+                            markdown.update(cx, |this, cx| {
+                                this.copied_code_blocks.insert(id.clone());
+                                cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                                cx.spawn(async move |this, cx| {
+                                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                                    cx.update(|cx| {
+                                        this.update(cx, |this, cx| {
+                                            this.copied_code_blocks.remove(&id);
+                                            cx.notify();
+                                        })
+                                    })
+                                    .ok();
                                 })
-                            })
-                            .ok();
-                        })
-                        .detach();
-                    });
-                }
-            }),
+                                .detach();
+                            });
+                        }
+                    }),
+            ),
     )
 }
 

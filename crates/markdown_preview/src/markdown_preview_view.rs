@@ -10,14 +10,15 @@ use anyhow::{Context as _, Result};
 use editor::scroll::Autoscroll;
 use editor::{Editor, EditorEvent, MultiBufferOffset, SelectionEffects};
 use gpui::{
-    App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, ImageSource,
-    InteractiveElement, IntoElement, IsZero, Pixels, Render, Resource, RetainAllImageCache,
-    ScrollHandle, SharedString, SharedUri, Subscription, Task, WeakEntity, Window, point, px,
+    App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    ImageSource, InteractiveElement, IntoElement, IsZero, Pixels, Render, Resource,
+    RetainAllImageCache, ScrollHandle, SharedString, SharedUri, Subscription, Task, WeakEntity,
+    Window, point, px,
 };
 use language::LanguageRegistry;
 use markdown::{
     CodeBlockRenderer, CopyButtonVisibility, Markdown, MarkdownElement, MarkdownFont,
-    MarkdownOptions, MarkdownStyle,
+    MarkdownOptions, MarkdownStyle, MermaidDiagramImage,
 };
 use project::search::SearchQuery;
 use project::{Project, ProjectPath};
@@ -36,6 +37,7 @@ use workspace::{ItemId, Pane, SaveIntent, Workspace, WorkspaceId, delete_unloade
 use zed_actions::{DecreaseBufferFontSize, IncreaseBufferFontSize, ResetBufferFontSize};
 
 use crate::markdown_preview_settings::MarkdownPreviewSettings;
+use crate::mermaid_diagram_viewer::MermaidDiagramViewer;
 use crate::{
     CloseAndReturnToEditor, OpenFollowingPreview, OpenPreview, OpenPreviewToTheSide, ScrollDown,
     ScrollDownByItem,
@@ -56,6 +58,7 @@ pub struct MarkdownPreviewView {
     base_directory: Option<PathBuf>,
     pending_update_task: Option<Task<Result<()>>>,
     mode: MarkdownPreviewMode,
+    expanded_mermaid_diagram: Option<Entity<MermaidDiagramViewer>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -287,6 +290,7 @@ impl MarkdownPreviewView {
                 base_directory: None,
                 pending_update_task: None,
                 mode,
+                expanded_mermaid_diagram: None,
             };
 
             this.set_editor(active_editor, window, cx);
@@ -913,6 +917,16 @@ impl MarkdownPreviewView {
                         cx,
                     );
                 }
+            })
+            .on_mermaid_expand({
+                let view_handle = cx.entity().downgrade();
+                move |diagram, window, cx| {
+                    view_handle
+                        .update(cx, |this, cx| {
+                            this.expand_mermaid_diagram(diagram.clone(), window, cx);
+                        })
+                        .ok();
+                }
             });
 
         if let Some(active_editor) = active_editor {
@@ -943,6 +957,28 @@ impl MarkdownPreviewView {
         }
 
         markdown_element
+    }
+
+    fn expand_mermaid_diagram(
+        &mut self,
+        diagram: MermaidDiagramImage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let viewer = cx.new(|cx| MermaidDiagramViewer::new(diagram, cx));
+        cx.subscribe_in(
+            &viewer,
+            window,
+            |this, _viewer, _: &DismissEvent, window, cx| {
+                this.expanded_mermaid_diagram = None;
+                this.focus_handle.focus(window, cx);
+                cx.notify();
+            },
+        )
+        .detach();
+        viewer.read(cx).focus_handle(cx).focus(window, cx);
+        self.expanded_mermaid_diagram = Some(viewer);
+        cx.notify();
     }
 
     fn apply_checkbox_toggle_to_editor(
@@ -1288,6 +1324,7 @@ impl Render for MarkdownPreviewView {
             .w_full()
             .flex_1()
             .min_h_0()
+            .relative()
             .bg(bg_color)
             .child(
                 WithRemSize::new(preview_font_size).size_full().child(
@@ -1363,6 +1400,12 @@ impl Render for MarkdownPreviewView {
                                 .child(content)
                         }),
                 ),
+            )
+            .when_some(
+                self.expanded_mermaid_diagram.clone(),
+                |this, expanded_diagram| {
+                    this.child(div().occlude().absolute().inset_0().child(expanded_diagram))
+                },
             )
             .vertical_scrollbar_for(&self.scroll_handle, window, cx)
     }

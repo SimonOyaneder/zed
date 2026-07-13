@@ -3,6 +3,7 @@ use workspace::Workspace;
 
 pub mod markdown_preview_settings;
 pub mod markdown_preview_view;
+pub mod mermaid_diagram_viewer;
 
 pub use zed_actions::preview::markdown::{OpenPreview, OpenPreviewToTheSide};
 
@@ -33,6 +34,22 @@ actions!(
         OpenFollowingPreview,
         /// Closes the markdown preview and returns focus to the source editor.
         CloseAndReturnToEditor
+    ]
+);
+
+actions!(
+    diagram_viewer,
+    [
+        /// Zooms in on the expanded mermaid diagram.
+        ZoomIn,
+        /// Zooms out on the expanded mermaid diagram.
+        ZoomOut,
+        /// Resets the expanded mermaid diagram zoom to 100%.
+        ResetZoom,
+        /// Fits the expanded mermaid diagram to the view.
+        FitToView,
+        /// Closes the expanded mermaid diagram viewer.
+        Close
     ]
 );
 

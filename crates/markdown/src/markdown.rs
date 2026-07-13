@@ -12,6 +12,7 @@ use gpui::UnderlineStyle;
 use language::LanguageName;
 
 use log::Level;
+pub use mermaid::MermaidDiagramImage;
 use mermaid::{
     MermaidState, ParsedMarkdownMermaidDiagram, extract_mermaid_diagrams, render_mermaid_diagram,
 };
@@ -59,6 +60,7 @@ type LinkStyleCallback = Rc<dyn Fn(&str, &App) -> Option<TextStyleRefinement>>;
 pub type CodeSpanLinkCallback = Arc<dyn Fn(&str, &App) -> Option<SharedString> + 'static>;
 type SourceClickCallback = Box<dyn Fn(usize, usize, &mut Window, &mut App) -> bool>;
 type CheckboxToggleCallback = Rc<dyn Fn(Range<usize>, bool, &mut Window, &mut App)>;
+pub(crate) type MermaidExpandCallback = Rc<dyn Fn(&MermaidDiagramImage, &mut Window, &mut App)>;
 
 #[derive(Clone, Copy, Default)]
 pub struct BlockQuoteKindColors {
@@ -1249,6 +1251,7 @@ pub struct MarkdownElement {
     code_span_link: Option<CodeSpanLinkCallback>,
     on_source_click: Option<SourceClickCallback>,
     on_checkbox_toggle: Option<CheckboxToggleCallback>,
+    on_mermaid_expand: Option<MermaidExpandCallback>,
     image_resolver: Option<Box<dyn Fn(&str) -> Option<ImageSource>>>,
     show_root_block_markers: bool,
     autoscroll: AutoscrollBehavior,
@@ -1268,6 +1271,7 @@ impl MarkdownElement {
             code_span_link: None,
             on_source_click: None,
             on_checkbox_toggle: None,
+            on_mermaid_expand: None,
             image_resolver: None,
             show_root_block_markers: false,
             autoscroll: AutoscrollBehavior::Propagate,
@@ -1329,6 +1333,16 @@ impl MarkdownElement {
         handler: impl Fn(Range<usize>, bool, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_checkbox_toggle = Some(Rc::new(handler));
+        self
+    }
+
+    /// Registers a handler invoked when the user clicks a rendered mermaid
+    /// diagram (or its expand button), e.g. to open a zoomable viewer.
+    pub fn on_mermaid_expand(
+        mut self,
+        handler: impl Fn(&MermaidDiagramImage, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_mermaid_expand = Some(Rc::new(handler));
         self
     }
 
@@ -2244,6 +2258,7 @@ impl Element for MarkdownElement {
                                         range.start,
                                         showing_code,
                                         copy_button_visibility,
+                                        self.on_mermaid_expand.clone(),
                                     ),
                                 );
                                 rendered_mermaid_block = true;
